@@ -87,6 +87,15 @@ function Get-DependencyEvents {
         }
     }
 
+    # If the export file was created by an older version of this script (no ProcessFileVersion column),
+    # add that column to it first, so the new rows can be appended to it.
+
+    Update-ExportFileColumns
+
+    # Cache of process path -> FileVersionRaw, so each process file is only looked up once per run.
+
+    $versionCache = @{}
+
     # STEP 1: The below loops through each dependency row, collecting matching events,
     # and APPENDS them to the export CSV. That CSV is named based on the host name the script is ran on, as well.
 
@@ -95,11 +104,12 @@ function Get-DependencyEvents {
         $matched = @($parsedEvents | Where-Object {$_.ObjectName -imatch $dependency.string} |
             ForEach-Object {
                 [PSCustomObject]@{
-                    HostName    = $env:COMPUTERNAME
-                    Dependency  = $dependency.name
-                    ProcessName = $_.ProcessName
-                    ObjectName  = $_.ObjectName
-                    EventTime   = $_.EventTime.ToString('yyyy-MM-dd HH:mm:ss')
+                    HostName           = $env:COMPUTERNAME
+                    Dependency         = $dependency.name
+                    ProcessName        = $_.ProcessName
+                    ProcessFileVersion = Get-ProcessFileVersion $_.ProcessName $versionCache
+                    ObjectName         = $_.ObjectName
+                    EventTime          = $_.EventTime.ToString('yyyy-MM-dd HH:mm:ss')
                 }
             })
 
@@ -115,8 +125,10 @@ function Get-DependencyEvents {
     Remove-DuplicateDependencyEvents
 }
 
-# Reads the full export file back in, keeps only the most recent entry for each unique
-# Dependency + ProcessName + ObjectName combination, and rewrites the file with just those rows.
+# Reads the full export file back in, keeps only the most recent entry (by EventTime) for each unique
+# Dependency + ProcessName + ProcessFileVersion combination, and rewrites the file with just those rows.
+# (So if a process is updated, one row is kept for each version of it that was seen. The ObjectName shown is
+# the file from that combination's most recent event.)
 function Remove-DuplicateDependencyEvents {
 
     if (-not (Test-Path -Path $ExportPath)) {
@@ -127,20 +139,70 @@ function Remove-DuplicateDependencyEvents {
     $allRows = @(Import-Csv -Path $ExportPath)
 
     $latestRows = @($allRows |
-        Group-Object -Property Dependency, ProcessName, ObjectName |
+        Group-Object -Property Dependency, ProcessName, ProcessFileVersion |
         ForEach-Object {
             $_.Group |
                 Sort-Object -Property @{ Expression = { ConvertTo-EventDateTime $_.EventTime } } -Descending |
                 Select-Object -First 1
         } |
-        Sort-Object -Property Dependency, ProcessName, ObjectName |
-        Select-Object HostName, Dependency, ProcessName, ObjectName,
+        Sort-Object -Property Dependency, ProcessName, ProcessFileVersion |
+        Select-Object HostName, Dependency, ProcessName, ProcessFileVersion, ObjectName,
             @{Name = 'EventTime'; Expression = { (ConvertTo-EventDateTime $_.EventTime).ToString('yyyy-MM-dd HH:mm:ss') }})
 
     if ($latestRows.Count -gt 0) {
         $latestRows | Export-Csv -NoTypeInformation -Path $ExportPath -WhatIf:$false
     }
     Write-Host "De-duplicated $($ExportPath): $($allRows.Count) rows reduced to $($latestRows.Count) unique entries."
+}
+
+# Returns the FileVersionRaw property of the file at the given path (the ProcessName from a 4663 event).
+# Returns a blank value if the path is empty, the file no longer exists, or it can't be read.
+# Results are stored in the passed-in cache so the same file isn't looked up repeatedly.
+function Get-ProcessFileVersion {
+    param (
+        [string]$path,
+        [hashtable]$cache
+    )
+
+    if ([string]::IsNullOrWhiteSpace($path)) { return '' }
+    if ($cache.ContainsKey($path)) { return $cache[$path] }
+
+    $version = ''
+    try {
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $info = (Get-Item -LiteralPath $path -ErrorAction Stop).VersionInfo
+
+            # FileVersionRaw is the numeric version (e.g. 10.0.19041.3636). If this PowerShell version doesn't
+            # provide it, build the same value from the file's version number parts.
+            $raw = $info.FileVersionRaw
+            if ($null -eq $raw) {
+                $raw = New-Object System.Version($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart)
+            }
+            $version = $raw.ToString()
+        }
+    } catch {
+        $version = ''
+    }
+
+    $cache[$path] = $version
+    return $version
+}
+
+# Adds the ProcessFileVersion column (left blank) to an export file written by an older version of this script,
+# since Export-Csv -Append can't add a new column to an existing file on its own.
+function Update-ExportFileColumns {
+
+    if (-not (Test-Path -Path $ExportPath)) { return }
+
+    $existingRows = @(Import-Csv -Path $ExportPath)
+    if ($existingRows.Count -eq 0) { return }
+    if ($existingRows[0].PSObject.Properties.Name -contains 'ProcessFileVersion') { return }
+
+    Write-Host "Adding the ProcessFileVersion column to the existing export file..."
+    $existingRows |
+        Select-Object HostName, Dependency, ProcessName,
+            @{Name = 'ProcessFileVersion'; Expression = { '' }}, ObjectName, EventTime |
+        Export-Csv -NoTypeInformation -Path $ExportPath -WhatIf:$false
 }
 
 # Converts an EventTime value read back from the export CSV into a real date, so events can be compared by time.
